@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from .commands import ABORT, CANCEL, KINDS, OPEN, TRANSFER, Command
 from .lights import derive_light
 from .model import ACTIVE_PHASES, Door, Latch, Phase, Side
+from .permits import TransitPermit
 
 
 @dataclass
@@ -51,6 +52,8 @@ class AirlockSim:
         self.issued: list[Command] = []    # 全部已发指令（回放用）
         self.log: list[dict] = []          # 阶段日志
         self.violations: list[str] = []    # 联锁违例记录
+        # 两门共享的单张通行许可：占用状态显式化，双开的第二道防线
+        self.permit = TransitPermit()
         self._seq = 0
 
     # ---------------------------------------------------------------- 指令
@@ -95,6 +98,8 @@ class AirlockSim:
             "tick": self.tick,
             "pressure": {k: round(v, 6) for k, v in self.pressures.items()},
             "doors": {s.value: self._door_view(s) for s in Side},
+            "permit_holder": self.permit.holder.value
+            if self.permit.holder is not None else None,
             "events": events,
             "queue": [c.summary() for c in sorted(self.queue, key=lambda c: c.seq)],
             "hash": self._state_hash(),
@@ -206,10 +211,17 @@ class AirlockSim:
             ph = door.phase
             if ph is Phase.REQUESTED:
                 if not pump_busy:
+                    # 占用状态显式化：泵空闲即等价于通行许可空闲，
+                    # 均压启动由启动一侧获取这张两门共享许可，从源头杜绝双开。
+                    if not self.permit.acquire(side):  # 防御：许可与泵占用应始终一致
+                        self.violations.append(
+                            f"t{self.tick}: {side.value} 泵空闲但通行许可被占用，"
+                            f"拒绝启动均压")
+                        continue
                     door.phase = Phase.EQUALIZING
                     pump_busy = True
                     events.append(f"{side.value}: 均压开始，目标 "
-                                  f"{self._cabin(side):.1f} kPa")
+                                  f"{self._cabin(side):.1f} kPa（已获取通行许可）")
             elif ph is Phase.EQUALIZING:
                 target = self._cabin(side)
                 self._pump_toward(target)
@@ -242,7 +254,8 @@ class AirlockSim:
                 self._pump_toward(self.cfg.vestibule_rest)
                 if self.pressures["vest"] == self.cfg.vestibule_rest:
                     door.phase = Phase.SEALED
-                    events.append(f"{side.value}: 循环完成，恢复密封")
+                    self.permit.release(side)
+                    events.append(f"{side.value}: 循环完成，恢复密封（已释放通行许可）")
             elif ph is Phase.ABORTING:
                 if door.is_open:
                     door.is_open = False
@@ -254,7 +267,8 @@ class AirlockSim:
                     self._pump_toward(self.cfg.vestibule_rest)
                     if self.pressures["vest"] == self.cfg.vestibule_rest:
                         door.phase = Phase.SEALED
-                        events.append(f"{side.value}: 中止完成，恢复密封")
+                        self.permit.release(side)
+                        events.append(f"{side.value}: 中止完成，恢复密封（已释放通行许可）")
         return events
 
     # ---------------------------------------------------------------- 校验
@@ -264,6 +278,16 @@ class AirlockSim:
             self.violations.append(f"t{self.tick}: 双门同时开启")
         if fore.latch is Latch.RELEASED and aft.latch is Latch.RELEASED:
             self.violations.append(f"t{self.tick}: 双门闩同时释放")
+        # 通行许可层面的第二道联锁：许可只能被一侧持有，
+        # 任何处于活动均压流程的门都必须持有自己那张许可。
+        for side, door in ((Side.FORE, fore), (Side.AFT, aft)):
+            if door.phase in ACTIVE_PHASES and not self.permit.held_by(side):
+                self.violations.append(
+                    f"t{self.tick}: {side.value} 处于活动阶段({door.phase.value})"
+                    f"却未持有通行许可（占用状态失配）")
+            if door.is_open and not self.permit.held_by(side):
+                self.violations.append(
+                    f"t{self.tick}: {side.value} 开门但未持有通行许可")
         for side, door in ((Side.FORE, fore), (Side.AFT, aft)):
             if door.is_open:
                 if door.latch is not Latch.RELEASED:
@@ -294,7 +318,8 @@ class AirlockSim:
         }
 
     def _state_hash(self) -> str:
-        parts: list = [self.tick, round(self.pressures["vest"], 6)]
+        parts: list = [self.tick, round(self.pressures["vest"], 6),
+                       self.permit.holder.value if self.permit.holder is not None else None]
         for side in (Side.FORE, Side.AFT):
             d = self.doors[side]
             parts += [d.phase.value, d.latch.value, d.is_open,

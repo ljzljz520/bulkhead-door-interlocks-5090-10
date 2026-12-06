@@ -1,0 +1,59 @@
+{
+  "project_version": "1.0",
+  "title": "same_tick_handoff_and_request",
+  "description": "交接班与开门请求同拍，核实两门不同时开启",
+  "source": {
+    "package": "airlock",
+    "package_version": "1.0.0",
+    "scenario": "same_tick_handoff_and_request",
+    "editable_inputs": "commands/config 均为可手工编辑的 JSON 字段",
+    "recheck": "python -m airlock open-project <本文件> --check"
+  },
+  "config": {
+    "fore_pressure": 101.3,
+    "aft_pressure": 80.0,
+    "vestibule_rest": 50.0,
+    "pump_rate": 8.0,
+    "equalized_threshold": 1.5,
+    "transit_ticks": 2,
+    "late_command_policy": "honor",
+    "commander": "P2"
+  },
+  "horizon": 30,
+  "commands": [
+    {
+      "tick": 0,
+      "delay": 0,
+      "kind": "open",
+      "door": "fore",
+      "issuer": "P1",
+      "args": []
+    },
+    {
+      "tick": 2,
+      "delay": 0,
+      "kind": "transfer",
+      "door": "aft",
+      "issuer": "P2",
+      "args": [
+        "P1"
+      ]
+    },
+    {
+      "tick": 2,
+      "delay": 0,
+      "kind": "open",
+      "door": "aft",
+      "issuer": "P2",
+      "args": []
+    },
+    {
+      "tick": 2,
+      "delay": 0,
+      "kind": "open",
+      "door": "aft",
+      "issuer": "P1",
+      "args": []
+    }
+  ]
+}

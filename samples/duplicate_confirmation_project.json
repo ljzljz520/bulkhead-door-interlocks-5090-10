@@ -1,0 +1,57 @@
+{
+  "project_version": "1.0",
+  "title": "duplicate_confirmation",
+  "description": "重复确认双击 vs 正常单击重放，比对占用许可与双开",
+  "source": {
+    "package": "airlock",
+    "package_version": "1.0.0",
+    "scenario": "duplicate_confirmation",
+    "editable_inputs": "commands/config 均为可手工编辑的 JSON 字段",
+    "recheck": "python -m airlock open-project <本文件> --check"
+  },
+  "config": {
+    "fore_pressure": 101.3,
+    "aft_pressure": 80.0,
+    "vestibule_rest": 50.0,
+    "pump_rate": 8.0,
+    "equalized_threshold": 1.5,
+    "transit_ticks": 2,
+    "late_command_policy": "honor",
+    "commander": "P2"
+  },
+  "horizon": 30,
+  "commands": [
+    {
+      "tick": 0,
+      "delay": 0,
+      "kind": "open",
+      "door": "fore",
+      "issuer": "P1",
+      "args": []
+    },
+    {
+      "tick": 0,
+      "delay": 0,
+      "kind": "open",
+      "door": "fore",
+      "issuer": "P1",
+      "args": []
+    },
+    {
+      "tick": 10,
+      "delay": 0,
+      "kind": "open",
+      "door": "aft",
+      "issuer": "P2",
+      "args": []
+    },
+    {
+      "tick": 10,
+      "delay": 0,
+      "kind": "open",
+      "door": "aft",
+      "issuer": "P2",
+      "args": []
+    }
+  ]
+}

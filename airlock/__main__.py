@@ -6,6 +6,8 @@
   python -m airlock run <场景> [--policy honor|revoke]
   python -m airlock replay <场景>       回放并逐拍核对状态哈希
   python -m airlock verify-sample       核验状态灯标注样例并回查原值
+  python -m airlock save-project <场景> <路径>   把可编辑输入与操作步骤存为工程
+  python -m airlock open-project <路径> [--check] 重开工程并复现两门状态灯
   python -m airlock play                进入可玩关卡
   python -m unittest discover -s tests  运行回归用例
 """
@@ -14,8 +16,10 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .projects import (build_project, open_project, reopen_matches,
+                       save_project)
 from .replay import verify_replay
-from .report import print_log
+from .report import light_board, print_log
 from .sampledata import DEFAULT_SAMPLE, verify_sample
 from .scenarios import SCENARIOS
 
@@ -30,6 +34,15 @@ def _run_scenario(name: str, policy: str | None) -> int:
     print()
     print_log(sim)
     return 1 if sim.violations else 0
+
+
+def _source_sim_for_project(path: str):
+    """按工程标题找回来源场景的原始运行，用于重开核对。"""
+    from .projects import load_project
+    title = load_project(path).get("title")
+    if title not in SCENARIOS:
+        return None
+    return SCENARIOS[title][0]()[0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,6 +63,15 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("path", nargs="?", default=str(DEFAULT_SAMPLE))
 
     sub.add_parser("play", help="进入可玩关卡")
+
+    p_save = sub.add_parser("save-project", help="把场景的可编辑输入与操作步骤存为工程")
+    p_save.add_argument("name", choices=sorted(SCENARIOS))
+    p_save.add_argument("path", help="工程 JSON 输出路径")
+
+    p_open = sub.add_parser("open-project", help="重开工程，逐拍重建并打印两门状态灯")
+    p_open.add_argument("path", help="工程 JSON 路径")
+    p_open.add_argument("--check", action="store_true",
+                        help="同时回放来源场景，逐拍核对哈希与占用许可")
 
     args = parser.parse_args(argv)
 
@@ -77,6 +99,27 @@ def main(argv: list[str] | None = None) -> int:
         from .play import play
         play()
         return 0
+    if args.cmd == "save-project":
+        fn, desc = SCENARIOS[args.name]
+        sim, _ = fn()
+        project = build_project(sim, title=args.name, description=desc)
+        out = save_project(args.path, project)
+        print(f"已保存工程：{out}（{len(project['commands'])} 步操作，"
+              f"horizon={project['horizon']} 拍）")
+        return 0
+    if args.cmd == "open-project":
+        rebuilt = open_project(args.path)
+        print(f"== 重开工程：{args.path}（{len(rebuilt.log)} 拍）==")
+        print(light_board(rebuilt))
+        print_log(rebuilt)
+        if args.check:
+            src = _source_sim_for_project(args.path)
+            if src is not None:
+                ok, diverge = reopen_matches(src, args.path)
+                print("重开核对：" + (
+                    "逐拍哈希与占用许可一致" if ok else f"分叉于 t{diverge}"))
+                return 0 if ok else 1
+        return 1 if rebuilt.violations else 0
 
     # 默认：直接启动样例一
     return _run_scenario("vestibule_demo", None)

@@ -40,6 +40,8 @@ def light_board(sim: AirlockSim) -> str:
         lines.append(f"  {label} {side.value:<4}: [{view['light']:<6}] "
                      f"{view['phase']:<10} 闩={view['latch']:<9} "
                      f"ΔP={view['delta_p']:.1f}kPa 授权={view['authority']}")
+    holder = sim.permit.holder.value if sim.permit.holder is not None else "空闲"
+    lines.append(f"  通行许可(两门共享): {holder}")
     lines.append(f"  前室压力: {sim.pressures['vest']:.1f} kPa "
                  f"(前舱 {sim.pressures['fore']:.1f} / 后舱 {sim.pressures['aft']:.1f})")
     return "\n".join(lines)

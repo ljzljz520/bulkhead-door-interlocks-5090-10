@@ -144,6 +144,48 @@ def open_vs_cancel_race() -> tuple[AirlockSim, list[str]]:
     return sim, notes
 
 
+def duplicate_confirmation() -> tuple[AirlockSim, list[str]]:
+    """样例七：重复确认（双击）开门 vs 正常单击，重放比对占用状态。
+
+    同一局面按两种输入顺序重放：
+      A 正常单击：每扇门只发一次 open；
+      B 重复确认：每扇门的 open 连发两次（第二次落在 REQUESTED/忙阶段）。
+    两次运行逐拍哈希（含共享通行许可）必须一致：重复确认被幂等拒绝，
+    既不会双开，也不会把门卡在永久占用。
+    """
+    def build(duplicate: bool) -> AirlockSim:
+        sim = AirlockSim()
+
+        def maybe_open(side: Side, player: str) -> None:
+            sim.issue(OPEN, side, player)
+            if duplicate:
+                sim.issue(OPEN, side, player)   # 重复确认：同拍再发一次
+
+        maybe_open(Side.FORE, "P1")
+        sim.run_until(10)
+        maybe_open(Side.AFT, "P2")
+        sim.run_until(30)
+        return sim
+
+    single = build(False)
+    doubled = build(True)
+    notes: list[str] = []
+    same_hash = all(a["hash"] == b["hash"]
+                    for a, b in zip(single.log, doubled.log))
+    notes.append(f"单击 vs 重复确认逐拍哈希（含通行许可）一致: {same_hash}")
+    dup_events = [ev for e in doubled.log for ev in e["events"]
+                  if "已有待处理请求" in ev or "门忙" in ev]
+    notes.append(f"重复确认被幂等拒绝 {len(dup_events)} 次，未产生第二条均压流程")
+    stuck = [e["tick"] for e in doubled.log
+             if e["permit_holder"] is not None
+             and all(e["doors"][s]["phase"] == "SEALED" for s in ("fore", "aft"))]
+    notes.append(f"密封却仍占用许可的卡死拍: {stuck or '无（许可随循环/中止释放）'}")
+    both_open = [e["tick"] for e in doubled.log
+                 if e["doors"]["fore"]["open"] and e["doors"]["aft"]["open"]]
+    notes.append(f"重复确认路径双门同开拍: {both_open or '无（联锁成立）'}")
+    return doubled, notes
+
+
 SCENARIOS = {
     "vestibule_demo": (vestibule_demo,
                        "一扇均压未开始+一扇已接通：同拍转手取消旧请求，接通门拒新命令"),
@@ -157,4 +199,6 @@ SCENARIOS = {
                                       "交接班与开门请求同拍，核实两门不同时开启"),
     "open_vs_cancel_race": (open_vs_cancel_race,
                             "一人发开门令另一人取消均压，逐阶段检查双开"),
+    "duplicate_confirmation": (duplicate_confirmation,
+                               "重复确认双击 vs 正常单击重放，比对占用许可与双开"),
 }

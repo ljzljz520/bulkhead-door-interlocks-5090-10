@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from .commands import ABORT, CANCEL, OPEN, TRANSFER
 from .model import Side
+from .projects import build_project, save_project
 from .report import format_entry, light_board
 from .sim import AirlockSim
 
@@ -19,6 +20,7 @@ INTRO = """=== 船员协作舱：带前室的双闸舱 ===
   transfer fore|aft P  把门的授权移交给玩家 P（如 P2）
   tick [n]             推进 n 拍（默认 1）
   lights               查看两门状态灯
+  save <路径>          把可编辑输入与操作步骤存为工程（可 open-project 重开）
   review               复盘全部阶段日志
   quit                 退出
 """
@@ -65,6 +67,17 @@ def play() -> None:
             continue
         if cmd == "lights":
             print(light_board(sim))
+            continue
+        if cmd == "save":
+            if len(parts) != 2:
+                print("用法：save <工程路径.json>")
+                continue
+            project = build_project(sim, title="play_session",
+                                    description="船员协作舱可玩关卡操作步骤")
+            out = save_project(parts[1], project)
+            print(f"已保存工程：{out}（{len(project['commands'])} 步操作，"
+                  f"horizon={project['horizon']} 拍）。可用 "
+                  f"python -m airlock open-project {out} 重开。")
             continue
         if cmd == "review":
             for e in sim.log:

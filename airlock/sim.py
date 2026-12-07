@@ -17,9 +17,10 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from .commands import ABORT, CANCEL, KINDS, OPEN, TRANSFER, Command
+from .commands import ABORT, CANCEL, CONFIRM, KINDS, OPEN, TRANSFER, Command
 from .lights import derive_light
-from .model import ACTIVE_PHASES, Door, Latch, Phase, Side
+from .model import (ACTIVE_PHASES, Door, Latch, Permit, PermitState, Phase,
+                    Side)
 
 
 @dataclass
@@ -32,6 +33,8 @@ class SimConfig:
     transit_ticks: int = 2              # 门保持开启的拍数
     late_command_policy: str = "honor"  # 在途旧令晚到：honor=按原授权完成 / revoke=撤销
     commander: str | None = "P2"        # 指挥员，可中止任一门的均压
+    require_confirm: bool = False       # True：REQUESTED 须二次确认后才占用前室
+    legacy_interlock: bool = False      # True：复现旧版联锁缺陷（重复确认不去重、不移交释放）
 
 
 class AirlockSim:
@@ -47,6 +50,9 @@ class AirlockSim:
             Side.FORE: Door(Side.FORE, authority="P1"),
             Side.AFT: Door(Side.AFT, authority="P2"),
         }
+        self.permit = Permit()             # 两门共享的前室通行许可（唯一台账）
+        self._permit_seq = 0
+        self._request_seq = 0
         self.queue: list[Command] = []     # 在途指令
         self.issued: list[Command] = []    # 全部已发指令（回放用）
         self.log: list[dict] = []          # 阶段日志
@@ -116,11 +122,34 @@ class AirlockSim:
         door = self.doors[cmd.door]
         if cmd.kind == OPEN:
             return self._settle_open(cmd, door)
+        if cmd.kind == CONFIRM:
+            return self._settle_confirm(cmd, door)
         if cmd.kind == CANCEL:
             return self._settle_cancel(cmd, door)
         if cmd.kind == ABORT:
             return self._settle_abort(cmd, door)
         return self._settle_transfer(cmd, door)
+
+    # ---- 共享许可 ----
+    def _permit_free(self) -> bool:
+        return self.permit.is_free()
+
+    def _issue_permit(self, door: Door) -> None:
+        """为某个已确认的请求签发前室通行许可（同一时刻只签一张）。"""
+        self._permit_seq += 1
+        self.permit = Permit(permit_id=self._permit_seq, side=door.side,
+                             generation=door.auth_generation,
+                             request_id=door.request_id,
+                             state=PermitState.HELD)
+
+    def _release_permit(self, why: str, events: list[str]) -> None:
+        if not self.permit.is_free():
+            events.append(f"前室许可回收（{self.permit.side.value}）: {why}")
+            self.permit = Permit(state=PermitState.FREE)
+
+    def _new_request_id(self) -> str:
+        self._request_seq += 1
+        return f"r{self._request_seq}"
 
     def _settle_open(self, cmd: Command, door: Door) -> list[str]:
         stale = cmd.generation != door.auth_generation
@@ -139,15 +168,65 @@ class AirlockSim:
         elif cmd.issuer != door.authority:
             return [f"reject {cmd.summary()}: 非本门授权者(当前={door.authority})"]
 
-        if door.phase is Phase.SEALED:
-            door.phase = Phase.REQUESTED
-            door.requester = cmd.issuer
-            door.request_generation = door.auth_generation
-            accept = f"accept 开门请求 {cmd.door.value} by {cmd.issuer} -> REQUESTED"
-            return [note, accept] if note else [accept]
-        if door.phase is Phase.REQUESTED:
-            return [f"reject {cmd.summary()}: 已有待处理请求"]
-        return [f"reject {cmd.summary()}: 门忙({door.phase.value})，须先完成或中止均压"]
+        if door.phase is not Phase.SEALED:
+            if door.phase is Phase.REQUESTED:
+                return [f"reject {cmd.summary()}: 已有待处理请求"]
+            return [f"reject {cmd.summary()}: 门忙({door.phase.value})，须先完成或中止均压"]
+        # 前室许可只发给一侧；另一侧已有占用时，新请求排队等许可回收。
+        if not self._permit_free():
+            return [f"reject {cmd.summary()}: 前室已被 "
+                    f"{self.permit.side.value if self.permit.side else '?'} 占用"
+                    f"（许可 {self.permit.permit_id}），另一请求不得登记"]
+
+        door.phase = Phase.REQUESTED
+        door.requester = cmd.issuer
+        door.request_generation = door.auth_generation
+        door.request_id = self._new_request_id()
+        door.confirmed = False
+        door.confirm_generation = -1
+        door.confirm_count = 0
+        accept = (f"accept 开门请求 {cmd.door.value} by {cmd.issuer} "
+                  f"-> REQUESTED (请求 {door.request_id})")
+        if self.cfg.require_confirm:
+            accept += "，待二次确认"
+        return [note, accept] if note else [accept]
+
+    def _settle_confirm(self, cmd: Command, door: Door) -> list[str]:
+        if cmd.issuer != door.authority:
+            return [f"reject {cmd.summary()}: 非本门授权者(当前={door.authority})"]
+        if door.phase is not Phase.REQUESTED:
+            # 旧版缺陷：确认不看阶段，会为已活动/已取消的门再签一次许可
+            if self.cfg.legacy_interlock:
+                self._issue_permit(door)
+                return [f"旧版: {cmd.door.value} 在 {door.phase.value} 阶段仍签发许可"
+                        f"（许可 {self.permit.permit_id}）"]
+            return [f"reject {cmd.summary()}: 当前阶段({door.phase.value})无待确认请求"]
+        if not self._permit_free():
+            return [f"reject {cmd.summary()}: 前室许可已被 "
+                    f"{self.permit.side.value if self.permit.side else '?'} 占用"]
+
+        # 确认落在授权移交之后 -> 旧确认作废，防止换岗前重复确认复活旧请求。
+        if cmd.generation != door.auth_generation and not self.cfg.legacy_interlock:
+            events = [f"{cmd.door.value}: 确认来自旧授权代 "
+                      f"(gen {cmd.generation}<当前{door.auth_generation})，作废"]
+            door.phase = Phase.SEALED
+            door.requester = None
+            door.request_id = None
+            events.append(f"{cmd.door.value}: 旧确认作废后取消请求，回到 SEALED")
+            return events
+
+        door.confirm_count += 1
+        if door.confirmed and not self.cfg.legacy_interlock:
+            return [f"{cmd.door.value}: 重复确认忽略（请求 {door.request_id} "
+                    f"已确认，第 {door.confirm_count} 次到达不重复占用前室）"]
+
+        door.confirmed = True
+        door.confirm_generation = door.auth_generation
+        if not self.permit.is_free():
+            return [f"reject {cmd.summary()}: 前室许可已被占用"]
+        self._issue_permit(door)
+        return [f"{cmd.door.value}: 二次确认落账，签发前室许可 "
+                f"{self.permit.permit_id}（请求 {door.request_id}）"]
 
     def _settle_cancel(self, cmd: Command, door: Door) -> list[str]:
         if cmd.issuer not in (door.authority, self.cfg.commander):
@@ -155,7 +234,12 @@ class AirlockSim:
         if door.phase is Phase.REQUESTED:
             door.phase = Phase.SEALED
             door.requester = None
-            return [f"{cmd.door.value}: 待处理请求已取消（均压尚未开始）"]
+            door.request_id = None
+            door.confirmed = False
+            events = [f"{cmd.door.value}: 待处理请求已取消（均压尚未开始）"]
+            if not self.cfg.legacy_interlock:
+                self._release_permit("请求取消", events)
+            return events
         if door.phase is Phase.SEALED:
             return [f"reject {cmd.summary()}: 无请求可取消"]
         return [f"reject {cmd.summary()}: 均压已启动({door.phase.value})，"
@@ -180,9 +264,14 @@ class AirlockSim:
                   f"(gen {door.auth_generation})"]
         if door.phase is Phase.REQUESTED and \
                 door.request_generation < door.auth_generation:
+            # 换岗必须一并回收已发但未被消费的许可，否则另一侧永远登记不上。
             door.phase = Phase.SEALED
             door.requester = None
+            door.request_id = None
+            door.confirmed = False
             events.append(f"{cmd.door.value}: 同拍转手，取消旧请求（均压尚未开始）")
+            if not self.cfg.legacy_interlock:
+                self._release_permit("同拍转手取消请求", events)
         elif door.phase in ACTIVE_PHASES:
             events.append(f"{cmd.door.value}: 换岗发生在均压流程中，流程继续，"
                           f"须先完成或中止再受理新命令")
@@ -205,9 +294,17 @@ class AirlockSim:
             door = self.doors[side]
             ph = door.phase
             if ph is Phase.REQUESTED:
-                if not pump_busy:
+                # 二次确认开启时，未确认的请求不占用前室、不启动均压。
+                if self.cfg.require_confirm and not door.confirmed:
+                    continue
+                # 旧版缺陷：只按“泵是否忙”放行，不核对许可归属，
+                # 另一侧持有时仍可启动，最终双开。
+                if not pump_busy and (self.cfg.legacy_interlock
+                                      or self._permit_for(side)):
                     door.phase = Phase.EQUALIZING
                     pump_busy = True
+                    if not self.cfg.legacy_interlock:
+                        self.permit.state = PermitState.CONSUMED
                     events.append(f"{side.value}: 均压开始，目标 "
                                   f"{self._cabin(side):.1f} kPa")
             elif ph is Phase.EQUALIZING:
@@ -243,6 +340,8 @@ class AirlockSim:
                 if self.pressures["vest"] == self.cfg.vestibule_rest:
                     door.phase = Phase.SEALED
                     events.append(f"{side.value}: 循环完成，恢复密封")
+                    if not self.cfg.legacy_interlock:
+                        self._release_permit("循环完成", events)
             elif ph is Phase.ABORTING:
                 if door.is_open:
                     door.is_open = False
@@ -255,7 +354,15 @@ class AirlockSim:
                     if self.pressures["vest"] == self.cfg.vestibule_rest:
                         door.phase = Phase.SEALED
                         events.append(f"{side.value}: 中止完成，恢复密封")
+                        if not self.cfg.legacy_interlock:
+                            self._release_permit("中止完成", events)
         return events
+
+    def _permit_for(self, side: Side) -> bool:
+        """许可是否属于该侧且未被他人占用（供物理门核对）。"""
+        return (self.permit.side is side
+                and self.permit.state in (PermitState.HELD, PermitState.CONSUMED)
+                and isinstance(self.permit.request_id, str))
 
     # ---------------------------------------------------------------- 校验
     def _check_invariants(self, prev_vest: float) -> None:
